@@ -1,27 +1,32 @@
-"""Checks for dmarc_read_v4_1 (v3.1, v4.0 and v4.1 checks) with made-up reports (placeholders only).
-Run: python3 tests/run_tests.py  (from the folder holding dmarc_read_v4_1.py)
+"""Checks for dmarc_read_v4_6 (v3.1 to v4.6 checks) with made-up reports (placeholders only).
+Run: python3 tests/run_tests.py  (from the folder holding dmarc_read_v4_6.py)
 Reverse DNS is replaced by a fake table so the tests work offline."""
 import contextlib, io, sys, tempfile, zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import dmarc_read_v4_1 as d
+import dmarc_read_v4_6 as d
 
 DAY = 86400
 BASE = 1790899200  # 2026-10-02 00:00 UTC
 
 
-def report(day, rid, p="none", pct=100, rows=(("192.0.2.10", 2, "pass", "pass"),)):
+def report(day, rid, p="none", pct=100, rows=(("192.0.2.10", 2, "pass", "pass"),), dom="example.com"):
     begin = BASE + day * DAY
     recs = "".join(
         f"<record><row><source_ip>{ip}</source_ip><count>{n}</count><policy_evaluated>"
         f"<disposition>none</disposition><dkim>{dk}</dkim><spf>{sp}</spf></policy_evaluated></row>"
-        f"<identifiers><header_from>example.com</header_from></identifiers><auth_results/></record>"
-        for ip, n, dk, sp in rows)
+        f"<identifiers><header_from>{dom}</header_from></identifiers>"
+        f"<auth_results>{''.join(auth)}</auth_results></record>"
+        for ip, n, dk, sp, *auth in rows)
     return (f"<feedback><report_metadata><org_name>mail.example.net</org_name><report_id>{rid}</report_id>"
             f"<date_range><begin>{begin}</begin><end>{begin + DAY - 1}</end></date_range></report_metadata>"
-            f"<policy_published><domain>example.com</domain><p>{p}</p><pct>{pct}</pct></policy_published>"
+            f"<policy_published><domain>{dom}</domain><p>{p}</p><pct>{pct}</pct></policy_published>"
             f"{recs}</feedback>")
+
+
+OTHER_SIG = "<dkim><domain>mailer.example.biz</domain><result>pass</result><selector>s1</selector></dkim>"
+SOFTFAIL = "<spf><domain>example.com</domain><result>softfail</result></spf>"
 
 
 def files(tmp, specs, as_zip=True):
@@ -42,14 +47,15 @@ FAKE = {"192.0.2.10": ("mail.example.net", True), "192.0.2.20": ("fwd.example.or
 KNOWN = ["example.net", "example.org"]
 
 
-def run(paths):
+def run(paths, not_ours=None):
     reps = [d.parse_report(p) for p in paths]
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         reps = d.drop_duplicates(reps)
         lookups = {ip: FAKE.get(ip, ("no PTR record", False))
                    for r in reps for ip in (rec["ip"] for rec in r["records"])}
-        issues = d.summarize(reps, lookups, KNOWN)
+        issues = (d.summarize(reps, lookups, KNOWN) if not_ours is None
+                  else d.summarize(reps, lookups, KNOWN, not_ours))
     return buf.getvalue(), issues
 
 
@@ -96,15 +102,23 @@ with tempfile.TemporaryDirectory() as tmp:
     ok &= check("same-day split -> stricter is now", "Policy now: p=quarantine pct=25" in out, out)
 
 with tempfile.TemporaryDirectory() as tmp:
-    # 6. quarantine 100% for 15 days -> reject; reject 100% -> full enforcement
+    # 6. (4.6) quarantine 100%: reject is optional, and only after 30 clean days
     out, _ = run(files(tmp, [report(0, "a", "quarantine", 100), report(14, "b", "quarantine", 100)]))
-    ok &= check("quarantine 100 -> reject", "READY to move to p=reject" in out, out)
+    ok &= check("quarantine 100, 15 days -> wait for 30", "NOT READY YET" in out
+                and "wait for at least 30, then consider p=reject (optional" in out
+                and "move to p=reject" not in out, out)
+    sub = Path(tmp) / "long"; sub.mkdir()
+    out, _ = run(files(sub, [report(0, "a2", "quarantine", 100), report(30, "b2", "quarantine", 100)]))
+    ok &= check("quarantine 100, 31 days -> reject optional", "READY to consider p=reject (optional" in out
+                and "sound end state" in out, out)
     out, _ = run(files(tmp, [report(0, "c", "reject", 100)]))
     ok &= check("reject -> full enforcement", "AT FULL ENFORCEMENT" in out, out)
 
 with tempfile.TemporaryDirectory() as tmp:
     # 7. failures and unknown senders still win over everything
-    rows = (("192.0.2.10", 2, "pass", "pass"), ("198.51.100.9", 1, "fail", "fail"))
+    # (4.3: this unknown sender's mail carries another domain's passing DKIM
+    # signature, so it looks like a real service that is not set up yet)
+    rows = (("192.0.2.10", 2, "pass", "pass"), ("198.51.100.9", 1, "fail", "fail", OTHER_SIG))
     out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]))
     ok &= check("failure and unknown -> NOT READY", "Verdict: NOT READY." in out and issues == 2, out)
 
@@ -124,6 +138,7 @@ def setup(tmp, filed, incoming):
     """filed / incoming: lists of (day, report_id, policy)."""
     src, dest = Path(tmp) / "Downloads", Path(tmp) / "Records"
     (dest / "Reports").mkdir(parents=True); src.mkdir()
+    (dest / "domain.txt").write_text("example.com\n")
     for i, (day, rid, p) in enumerate(filed):
         with zipfile.ZipFile(dest / "Reports" / f"old{i}.zip", "w") as z:
             z.writestr("r.xml", report(day, rid, p))
@@ -207,9 +222,11 @@ with tempfile.TemporaryDirectory() as tmp:
     import subprocess
     bad = Path(tmp) / "bad.zip"; bad.write_bytes(b"PK not really a zip")
     good = files(tmp, [report(0, "g")])[0]
-    script = Path(__file__).resolve().parent.parent / "dmarc_read_v4_1.py"
+    script = Path(__file__).resolve().parent.parent / "dmarc_read_v4_6.py"
+    import os
+    clean_env = {k: v for k, v in os.environ.items() if k != "DMARC_RECORDS"}
     run_ = subprocess.run([sys.executable, str(script), str(bad), good],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=clean_env)
     ok &= check("damaged zip reported, not a crash", "Could not read" in run_.stdout
                 and run_.returncode == 1 and "Traceback" not in run_.stderr,
                 run_.stdout + run_.stderr)
@@ -243,9 +260,11 @@ def raw_name(org, day, ext):
     return f"{org}!example.com!{begin}!{begin + DAY - 1}{ext}"
 
 
-def plain_setup(tmp):
+def plain_setup(tmp, domain_file=True):
     src, dest = Path(tmp) / "Downloads", Path(tmp) / "Records"
     (dest / "Reports").mkdir(parents=True); src.mkdir()
+    if domain_file:
+        (dest / "domain.txt").write_text("example.com  # this folder's domain\n")
     return src, dest
 
 
@@ -287,7 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src, dest = plain_setup(tmp)
     with zipfile.ZipFile(src / raw_name("mail.example.net", 3, ".zip"), "w") as z:
         z.writestr("r.xml", report(3, "E"))
-    script = Path(__file__).resolve().parent.parent / "dmarc_read_v4_1.py"
+    script = Path(__file__).resolve().parent.parent / "dmarc_read_v4_6.py"
     env = dict(os.environ, DMARC_RECORDS=str(dest))
     run_ = subprocess.run([sys.executable, str(script), "--file", str(src), "--yes"],
                           capture_output=True, text=True, env=env)
@@ -295,6 +314,270 @@ with tempfile.TemporaryDirectory() as tmp:
                 and len(list((dest / "Reports").iterdir())) == 1, run_.stdout + run_.stderr)
     ok &= check("filing prints NEW SENDER", "NEW SENDER  192.0.2.10" in run_.stdout
                 and (dest / "dmarc_history.json").exists(), run_.stdout + run_.stderr)
+
+# ---------------------------------------------------------------- v4.2 checks
+with tempfile.TemporaryDirectory() as tmp:
+    # 26. --file leaves another domain's report where it is
+    src, dest = plain_setup(tmp)
+    with zipfile.ZipFile(src / raw_name("mail.example.net", 3, ".zip"), "w") as z:
+        z.writestr("r.xml", report(3, "OWN"))
+    with zipfile.ZipFile(src / raw_name("mail.example.net", 4, ".zip").replace("example.com", "client.example"), "w") as z:
+        z.writestr("r.xml", report(4, "CLI", dom="client.example"))
+    out, problems, _ = file_run(src, dest, True)
+    ok &= check("other domain not filed", "Not filed:" in out and "client.example" in out and problems == 0
+                and len(list((dest / "Reports").iterdir())) == 1
+                and any("client.example" in p.name for p in src.iterdir()), out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 27. a new records folder with no domain.txt and nothing filed refuses to guess
+    src, dest = plain_setup(tmp, domain_file=False)
+    with zipfile.ZipFile(src / raw_name("mail.example.net", 3, ".zip"), "w") as z:
+        z.writestr("r.xml", report(3, "N"))
+    out, problems, _ = file_run(src, dest, True)
+    ok &= check("no domain set -> nothing filed", "Not filing" in out and problems == 1
+                and not list((dest / "Reports").iterdir()), out)
+
+# 28. the records domain is taken from domain.txt, else from what is already filed
+with tempfile.TemporaryDirectory() as tmp:
+    reps = [d.parse_report(p) for p in files(tmp, [report(0, "a"), report(1, "b")])]
+    ok &= check("domain inferred from filed reports", d.records_domain(tmp, reps) == "example.com", "")
+    (Path(tmp) / "domain.txt").write_text("# comment\nClient.Example.\n")
+    ok &= check("domain.txt wins", d.records_domain(tmp, reps) == "client.example", "")
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 29-30. two domains: one summary each; --domain keeps one
+    paths = files(tmp, [report(0, "a"), report(20, "b"), report(5, "c", dom="client.example")])
+    script = Path(__file__).resolve().parent.parent / "dmarc_read_v4_6.py"
+    clean_env = {k: v for k, v in os.environ.items() if k != "DMARC_RECORDS"}
+    run_ = subprocess.run([sys.executable, str(script), "--summary", *paths],
+                          capture_output=True, text=True, env=clean_env)
+    ok &= check("two domains -> two summaries", "one summary each" in run_.stdout
+                and run_.stdout.count("Domain:") == 2, run_.stdout + run_.stderr)
+    run_ = subprocess.run([sys.executable, str(script), "--summary", "--domain", "example.com", *paths],
+                          capture_output=True, text=True, env=clean_env)
+    ok &= check("--domain keeps one domain", "Left out reports for other domains: client.example" in run_.stdout
+                and run_.stdout.count("Domain:") == 1, run_.stdout + run_.stderr)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 31. DMARC_RECORDS summary uses the folder's own domain, history and Reports
+    src, dest = plain_setup(tmp)
+    for i, (dom, rid) in enumerate((("example.com", "x1"), ("client.example", "x2"))):
+        with zipfile.ZipFile(dest / "Reports" / f"r{i}.zip", "w") as z:
+            z.writestr("r.xml", report(i, rid, dom=dom))
+    env = dict(os.environ, DMARC_RECORDS=str(dest))
+    run_ = subprocess.run([sys.executable, str(script), "--summary"],
+                          capture_output=True, text=True, env=env)
+    ok &= check("records summary: own domain only", "Left out reports for other domains: client.example" in run_.stdout
+                and "History started: 1 report(s)" in run_.stdout
+                and (dest / "dmarc_history.json").exists(), run_.stdout + run_.stderr)
+
+# ---------------------------------------------------------------- v4.3 checks
+OUTSIDER = ("203.0.113.50", 1, "fail", "fail", SOFTFAIL)   # no PTR, nothing signed
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 44-47. an outsider's unsigned failing mail is listed but does not block
+    rows = (("192.0.2.10", 2, "pass", "pass"), OUTSIDER)
+    out, issues = run(files(tmp, [report(0, "a"), report(3, "b", rows=rows), report(20, "c")]))
+    ok &= check("outsider listed as UNAUTH", "UNAUTH   203.0.113.50" in out
+                and "Unknown senders: 0" in out and "Unauthorized senders: 1" in out, out)
+    ok &= check("outsider does not block", "READY to move to p=quarantine" in out and issues == 0, out)
+    ok &= check("check-first line shown", "Check first: 1 unauthorized sender(s)" in out, out)
+    ok &= check("reason: likely someone else", "likely someone else using your domain (a spoof)" in out
+                and "forwarder or relay" not in out, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 48. an outsider in the newest report does not block or restart the count
+    rows = (("192.0.2.10", 2, "pass", "pass"), OUTSIDER)
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]))
+    ok &= check("outsider in the newest report", "READY to move to p=quarantine" in out and issues == 0, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 49. an unknown sender whose mail passes still blocks
+    rows = (("192.0.2.10", 2, "pass", "pass"), ("198.51.100.9", 1, "pass", "pass"))
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]))
+    ok &= check("unknown passing sender still blocks", "Verdict: NOT READY." in out
+                and "Unknown senders: 1" in out and "UNAUTH" not in out and issues == 1, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 50. a known sender that fails unsigned is still your problem, not an outsider
+    rows = (("192.0.2.10", 1, "fail", "fail", SOFTFAIL),)
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]))
+    ok &= check("known sender failing still blocks", "Verdict: NOT READY." in out
+                and "UNAUTH" not in out and issues == 1, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 51. an unknown sender with some passing mail is never UNAUTH
+    rows = (("198.51.100.9", 1, "pass", "pass"), ("198.51.100.9", 1, "fail", "fail", SOFTFAIL))
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]))
+    ok &= check("mixed unknown sender stays UNKNOWN", "UNKNOWN  198.51.100.9" in out
+                and "UNAUTH" not in out and issues == 2, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 52-53. percentages never round up to 100 when something failed
+    big = (("192.0.2.10", 228, "pass", "pass"), OUTSIDER)
+    out, _ = run(files(tmp, [report(0, "a", rows=big), report(20, "b")]))
+    ok &= check("percent shows 99.x", "passed DMARC: 230 (99.6%), failed: 1" in out, out)
+    out, _ = run(files(tmp, [report(0, "a"), report(20, "b")]))
+    ok &= check("percent 100 only when all passed", "(100%), failed: 0" in out, out)
+
+# ---------------------------------------------------------------- v4.4 checks
+SIGNED_SPOOF = ("198.51.100.9", 1, "fail", "fail", OTHER_SIG, SOFTFAIL)   # signs with its own domain
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 54-56. a signed outsider blocks until it is on the not-ours list
+    rows = (("192.0.2.10", 2, "pass", "pass"), SIGNED_SPOOF)
+    paths = files(tmp, [report(0, "a"), report(3, "b", rows=rows), report(20, "c")])
+    out, issues = run(paths)
+    ok &= check("signed outsider blocks without the list", "UNKNOWN  198.51.100.9" in out and issues == 1, out)
+    out, issues = run(paths, ["198.51.100.9"])
+    ok &= check("not-ours by address does not block", "NOTOURS  198.51.100.9" in out
+                and "Not-ours senders: 1" in out and "Unknown senders: 0" in out
+                and "READY to move to p=quarantine" in out and issues == 0, out)
+    ok &= check("reason notes the not-ours list", "on your not-ours list" in out, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 57. the list also takes a reverse-DNS domain
+    rows = (("192.0.2.10", 2, "pass", "pass"), SIGNED_SPOOF)
+    out, issues = run(files(tmp, [report(0, "a"), report(3, "b", rows=rows), report(20, "c")]), ["example.biz"])
+    ok &= check("not-ours by domain", "NOTOURS  198.51.100.9" in out and issues == 0, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 58. a not-ours sender whose mail PASSED is the worst case: it blocks loudly
+    rows = (("192.0.2.10", 2, "pass", "pass"), ("198.51.100.9", 1, "pass", "pass"))
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b", rows=rows)]), ["198.51.100.9"])
+    ok &= check("not-ours sender that passes blocks", "Verdict: NOT READY." in out
+                and "sent mail that PASSED" in out and issues == 1, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 59. a known sender stays known even if it is also on the not-ours list
+    out, issues = run(files(tmp, [report(0, "a"), report(20, "b")]), ["192.0.2.10"])
+    ok &= check("known wins over not-ours", "NOTOURS" not in out and "known    192.0.2.10" in out
+                and issues == 0, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 60. an empty list changes nothing (same as 4.3)
+    rows = (("192.0.2.10", 2, "pass", "pass"), OUTSIDER)
+    out, issues = run(files(tmp, [report(0, "a"), report(3, "b", rows=rows), report(20, "c")]), [])
+    ok &= check("empty not-ours list changes nothing", "UNAUTH   203.0.113.50" in out
+                and "Not-ours" not in out and issues == 0, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 61. not_ours.txt in the records folder is picked up by --to
+    src, dest = plain_setup(tmp)
+    with zipfile.ZipFile(dest / "Reports" / "r0.zip", "w") as z:
+        z.writestr("r.xml", report(0, "n1", rows=(SIGNED_SPOOF,)))
+    (dest / "not_ours.txt").write_text("# checked: not ours\n198.51.100.9\n")
+    run_ = subprocess.run([sys.executable, str(script), "--summary", "--to", str(dest)],
+                          capture_output=True, text=True, env=clean_env)
+    ok &= check("not_ours.txt read from the records folder", "NOTOURS  198.51.100.9" in run_.stdout
+                and "Not-ours senders: 1" in run_.stdout, run_.stdout + run_.stderr)
+
+# ---------------------------------------------------------------- v4.5 checks
+with tempfile.TemporaryDirectory() as tmp:
+    # 62. moving to quarantine: pct is optional and the RFC 9989 caveat is stated with it
+    out, _ = run(files(tmp, [report(0, "a"), report(20, "b")]))
+    ok &= check("pct offered as optional, with the caveat", "optional: add pct=25" in out
+                and "RFC 9989 removed the tag" in out and "start with pct=25" not in out, out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 63. removing pct: the same fact, worded the same way
+    out, _ = run(files(tmp, [report(0, "a", "quarantine", 25), report(20, "b", "quarantine", 25)]))
+    ok &= check("remove-pct advice agrees", "READY to remove pct for full p=quarantine" in out
+                and "RFC 9989 removed the pct tag" in out and "already ignore it" in out, out)
+
+# ---------------------------------------------------------------- v4.6 checks
+from datetime import date
+FWD_SPF = "<spf><domain>fwd.example.org</domain><result>pass</result></spf>"
+OWN_SIG = "<dkim><domain>example.com</domain><result>pass</result><selector>s1</selector></dkim>"
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 64-66. forwarded mail is counted; domains only with --forwarded
+    rows = (("192.0.2.10", 5, "pass", "pass"), ("192.0.2.20", 3, "pass", "fail", OWN_SIG, FWD_SPF))
+    paths = files(tmp, [report(0, "a", rows=rows), report(20, "b")])
+    out, issues = run(paths)
+    ok &= check("forwarded mail counted", "Forwarded: 3 message(s) passed on your DKIM" in out
+                and issues == 0, out)
+    ok &= check("domains hidden by default", "fwd.example.org" not in out.split("Forwarded:")[-1]
+                and "--forwarded names the domains" in out, out)
+    reps = d.drop_duplicates([d.parse_report(p) for p in paths])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        d.summarize(reps, {ip: FAKE[ip] for ip in ("192.0.2.10", "192.0.2.20")}, KNOWN,
+                    show_forwarded=True)
+    ok &= check("--forwarded names the domain", "3 message(s): SPF checked fwd.example.org"
+                in buf.getvalue(), buf.getvalue())
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 67. no forwarded mail -> no line
+    out, _ = run(files(tmp, [report(0, "a"), report(20, "b")]))
+    ok &= check("no forwarded line when none", "Forwarded:" not in out, out)
+
+# 68-73. a confirmed sender is remembered when a later lookup fails
+hist = {"reports": {}, "senders": {}}
+day1, day2 = date(2026, 11, 11), date(2026, 11, 12)
+looks = {"192.0.2.20": ("fwd.example.org", True)}
+ok &= check("confirmed lookup is recorded", d.recall(hist, looks, day1) == {}
+            and hist["senders"]["192.0.2.20"] == {"name": "fwd.example.org", "confirmed": "2026-11-11"}, str(hist))
+looks = {"192.0.2.20": ("fwd.example.org", False)}
+used = d.recall(hist, looks, day2)
+ok &= check("failed forward lookup uses the remembered name", used == {"192.0.2.20": "2026-11-11"}
+            and looks["192.0.2.20"] == ("fwd.example.org", True), str(looks))
+looks = {"192.0.2.20": ("lookup timed out", False)}
+ok &= check("timed-out lookup uses the remembered name", bool(d.recall(hist, looks, day2))
+            and looks["192.0.2.20"] == ("fwd.example.org", True), str(looks))
+looks = {"192.0.2.20": ("mail.elsewhere.example", False)}
+ok &= check("a different name today is not remembered away", d.recall(hist, looks, day2) == {}
+            and looks["192.0.2.20"] == ("mail.elsewhere.example", False), str(looks))
+looks = {"192.0.2.20": ("fwd.example.org", False)}
+ok &= check("memory expires", d.recall(hist, looks, date(2026, 12, 20)) == {}
+            and looks["192.0.2.20"][1] is False, str(looks))
+looks = {"203.0.113.50": ("no PTR record", False)}
+ok &= check("never-confirmed sender stays unconfirmed", d.recall(hist, looks, day2) == {}
+            and looks["203.0.113.50"][1] is False, str(looks))
+
+with tempfile.TemporaryDirectory() as tmp:
+    # 74-75. the summary says so, and the verdict does not flip
+    rows = (("192.0.2.10", 2, "pass", "pass"), ("192.0.2.20", 1, "pass", "fail", OWN_SIG, FWD_SPF))
+    reps = [d.parse_report(p) for p in files(tmp, [report(0, "a", rows=rows), report(20, "b")])]
+    looks = {"192.0.2.10": FAKE["192.0.2.10"], "192.0.2.20": ("fwd.example.org", False)}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        bad = d.summarize(reps, dict(looks), KNOWN)
+    ok &= check("without memory a failed lookup blocks", bad == 1 and "UNKNOWN  192.0.2.20" in buf.getvalue(), buf.getvalue())
+    hist = {"reports": {}, "senders": {"192.0.2.20": {"name": "fwd.example.org",
+                                                      "confirmed": str(d.datetime.now(d.timezone.utc).date())}}}
+    used = d.recall(hist, looks)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        good = d.summarize(reps, looks, KNOWN, remembered=used)
+    out = buf.getvalue()
+    ok &= check("with memory the verdict holds", good == 0 and "known    192.0.2.20" in out
+                and "lookup failed today; last confirmed" in out
+                and "Lookups that failed today: 1" in out, out)
+
+# 4.6: a DMARC record that does not start exactly with v=DMARC1
+def dns_run(dmarc_txt):
+    table = {"example.com": ["v=spf1 include:_spf.example.net ~all"],
+             "s1._domainkey.example.com": ["v=DKIM1; k=rsa; p=QUJD"],
+             "_dmarc.example.com": dmarc_txt}
+    real = d.dig_txt
+    d.dig_txt = lambda name, server=None: table.get(name, [])
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            n = d.check_dns("example.com", "s1")
+    finally:
+        d.dig_txt = real
+    return buf.getvalue(), n
+
+out, n = dns_run([" v=DMARC1; p=none; rua=mailto:reports@example.com"])
+ok &= check("leading space in the DMARC record is named", n == 1
+            and "does not start exactly with v=DMARC1" in out and "As published: p=none" in out
+            and "0 DMARC records" not in out, out)
+out, n = dns_run(["v=DMARC1; p=none; rua=mailto:reports@example.com"])
+ok &= check("a correct DMARC record still passes", n == 0 and "DMARC OK: p=none" in out, out)
+out, n = dns_run([])
+ok &= check("no DMARC record still says 0 records", n == 1 and "0 DMARC records" in out, out)
 
 print("ALL PASSED" if ok else "SOME TESTS FAILED")
 sys.exit(0 if ok else 1)
