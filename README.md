@@ -1,6 +1,6 @@
 # dmarc-report-reader
 
-A small command-line tool, written in Python, that turns DMARC aggregate reports into a plain-language summary, says whether a domain looks ready for a stricter policy, and checks the domain's SPF, DKIM and DMARC records. Written and tested on macOS. Versions 3, 3.1, 4 and 4.1 need one third-party package, `defusedxml` (see Setup).
+A small command-line tool, written in Python, that turns DMARC aggregate reports into a plain-language summary, says whether a domain looks ready for a stricter policy, and checks the domain's SPF, DKIM and DMARC records. Written and tested on macOS. Versions 3 through 4.6 need one third-party package, `defusedxml` (see Setup).
 
 ## Why
 Mail providers send DMARC aggregate reports every day. They are XML, built for machines, and easy to ignore. This tool makes them readable so the early warning they carry is not wasted.
@@ -41,6 +41,21 @@ Mail providers send DMARC aggregate reports every day. They are XML, built for m
 - Optional `DMARC_RECORDS` setting: when it is set (in your shell settings, never in the repo), `--to`, `--history` and `--known` default to files in your records folder, and `--summary` with no file names reads your `Reports` folder.
 - 36 automated checks in `tests/run_tests.py`.
 
+**Version 4.2: one domain at a time.** For anyone who watches more than one domain. `--file` only files reports for the records folder's own domain (from `domain.txt`, or the domain already filed there), `--summary` gives one summary and verdict per domain, and the history and known senders come from the same records folder as the reports. `--domain` limits a run to one domain.
+
+**Version 4.3: outsiders are not blockers.** An unknown server whose mail was unsigned and failed is listed as `UNAUTH` (someone else using your domain) and no longer holds up the verdict. Failure reasons say so, and percentages never round up to 100.
+
+**Version 4.4: a not-ours list.** `not_ours.txt` in the records folder lists senders you have checked and know are not yours (an address or a domain). They show as `NOTOURS` and do not hold up the verdict, unless any of their mail passed.
+
+**Version 4.5: advice that agrees with itself.** The advice about `pct` is now consistent. `pct=25` is offered as optional when moving to quarantine, with the caveat that RFC 9989 removed the tag, so receivers that follow it ignore `pct` and apply the full policy.
+
+**Version 4.6: forwarded mail, remembered senders, optional reject.**
+- A Forwarded line counts mail that passed on your DKIM signature while SPF checked another domain (typical of forwarding). `--forwarded` names those domains.
+- A sender the tool has confirmed is remembered for 30 days, so one failed lookup today does not turn a known sender into an unknown one.
+- `--dns` says when a DMARC record is published but does not start exactly with `v=DMARC1`.
+- At full quarantine, the tool waits 30 clean days and then treats `p=reject` as optional, as RFC 9989 section 7.4 advises for domains whose people send everyday mail.
+- 79 automated checks in `tests/run_tests.py`.
+
 ## Setup
 ```
 python3 -m venv .venv
@@ -51,24 +66,24 @@ Keep your known senders in `known_senders.txt` beside the script (one domain per
 
 ## Usage
 ```
-python3 dmarc_read_v4_1.py --summary FILE [FILE ...]
-python3 dmarc_read_v4_1.py [--rdns] FILE [FILE ...]
-python3 dmarc_read_v4_1.py --dns DOMAIN[:SELECTOR] [--authoritative]
+python3 dmarc_read_v4_6.py --summary FILE [FILE ...]
+python3 dmarc_read_v4_6.py [--rdns] FILE [FILE ...]
+python3 dmarc_read_v4_6.py --dns DOMAIN[:SELECTOR] [--authoritative]
 ```
 A three-step routine for new reports (placeholder paths; keep the `export` line in your shell settings, not in the repo):
 ```
 export DMARC_RECORDS=/path/to/your/records
-python3 dmarc_read_v4_1.py --file /path/to/downloads          # dry run
-python3 dmarc_read_v4_1.py --file /path/to/downloads --yes    # file the reports
-python3 dmarc_read_v4_1.py --summary                          # read the filed reports
+python3 dmarc_read_v4_6.py --file /path/to/downloads          # dry run
+python3 dmarc_read_v4_6.py --file /path/to/downloads --yes    # file the reports
+python3 dmarc_read_v4_6.py --summary                          # read the filed reports
 ```
-`dmarc_read_v1.py` is the original version 1 and `dmarc_read_v2.py` is version 2 (standard library only), both kept for reference. `dmarc_read_v3.py` is version 3 and `dmarc_read_v3_1.py` is version 3.1. `dmarc_read_v4.py` is version 4. `dmarc_read_v4_1.py` is the current version.
+`dmarc_read_v1.py` is the original version 1 and `dmarc_read_v2.py` is version 2 (standard library only), both kept for reference. `dmarc_read_v3.py` is version 3 and `dmarc_read_v3_1.py` is version 3.1. `dmarc_read_v4.py` is version 4 and `dmarc_read_v4_1.py` is version 4.1. `dmarc_read_v4_6.py` is the current version (versions 4.2 to 4.5 are described above but not kept as separate files).
 
 ## Tests
 
     python3 tests/run_tests.py
 
-36 checks on made-up data with placeholder domains and documentation IP ranges. No network needed, but `defusedxml` must be installed.
+79 checks on made-up data with placeholder domains and documentation IP ranges. No network needed, but `defusedxml` must be installed. The tests import `dmarc_read_v4_6.py`.
 
 ## Sample output
 Made-up report, placeholder values only (`sample_report.xml`). Output shown is from version 3:
@@ -104,8 +119,9 @@ The second source shows the common case that looks alarming but is not: SPF fail
 ## How it was tested
 - Run on three real daily reports (identifying details not published); output checked field by field against the raw XML, and timestamps checked with macOS `date`.
 - Version 3 adds six tested parts (parsing, reverse DNS, known senders, summary and verdict, DNS check, command-line handling).
-- On my real domain's first 25 days of reports (2026-10-02 to 2026-10-26): 44 messages, 100% passed DMARC, every sender known and forward-confirmed. The domain has been at `p=quarantine` with `pct=25` since 2026-10-21.
-- Version 4.1 adds 11 checks (36 in all, all passing) and was also run on my real domain's reports.
+- On my real domain's first 25 days of reports (2026-10-02 to 2026-10-26): 44 messages, 100% passed DMARC, every sender known and forward-confirmed.
+- Version 4.6 has 79 checks, all passing, and was run on my real domain's reports.
+- On 2026-11-11, with all 61 automated checks of version 4.4 passing, the tool still gave two pieces of advice about the `pct` tag that could not both be right (the flaw was in versions 3.1 to 4.1). I found it by reading two outputs side by side, and version 4.5 fixed it.
 - Two real bugs were caught during the version 2 build: a top-level line pasted with an indent (Python accepted it; it would only have failed when `--dns` ran, so a clean syntax check is not proof of correct logic), and two lines joined by a paste followed by an auto-indent slip that Python reported as an IndentationError naming the exact line.
 
 ## Limits
